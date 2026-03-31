@@ -1,0 +1,1374 @@
+================================================================================
+PROJECT AEGIS — COMPLETE KNOWLEDGE BASE
+Regression & Time Series Course + Quant Finance CV Project
+================================================================================
+NSE Nifty 500 | Cross-Sectional Alpha | Regime-Adaptive Models
+================================================================================
+
+
+================================================================================
+PART 1: DATA PIPELINE — LINE BY LINE EXPLANATION (data_pipeline.py)
+================================================================================
+
+--------------------------------------------------------------------------------
+1.1 WHAT IS OHLCV DATA
+--------------------------------------------------------------------------------
+
+Every row in your raw data represents ONE trading day for ONE stock.
+
+    Open  : price at which the stock first traded when the market opened (9:15 AM IST)
+    High  : highest price traded during the entire day
+    Low   : lowest price traded during the entire day
+    Close : last traded price when the market closed (3:30 PM IST)
+    Volume: total number of shares that changed hands during the day
+
+Why Close matters most:
+    Most indicators, return calculations, and models use Close.
+    Close is the "settlement price" — the one that actually matters for portfolio valuation.
+
+auto_adjust=True in yfinance:
+    NSE stocks pay dividends and undergo stock splits. Without adjustment:
+    - A 1:2 stock split makes the price drop 50% overnight
+    - This looks like a crash but is not a loss for the investor
+    auto_adjust=True corrects for this by scaling all historical prices
+    so the series is continuous and economically meaningful.
+
+
+--------------------------------------------------------------------------------
+1.2 RETURNS — THE FOUNDATION OF EVERYTHING
+--------------------------------------------------------------------------------
+
+WHY WE USE RETURNS INSTEAD OF PRICES:
+
+    Prices are non-stationary (they trend upward over time).
+    Models assume stationarity. You cannot compare the price of RELIANCE in 2010
+    to the price in 2024 directly — inflation, splits, and growth make it meaningless.
+
+    Returns are approximately stationary and comparable across stocks and time.
+
+SIMPLE RETURN (what the pipeline computes):
+
+    r_t = (P_t - P_{t-1}) / P_{t-1} = P_t / P_{t-1} - 1
+
+    In code: close.pct_change(1)
+
+    Interpretation: a return of 0.02 means the stock gained 2% on that day.
+
+    For a 5-day return:
+    r_t(5) = (P_t - P_{t-5}) / P_{t-5}
+
+    In code: close.pct_change(5)
+
+LOG RETURN (used for Nifty index in the pipeline):
+
+    r_t = ln(P_t / P_{t-1})
+
+    In code: np.log(close / close.shift(1))
+
+    Key property: log returns are ADDITIVE over time.
+    If daily log returns are r_1, r_2, ..., r_n then:
+    Total log return over n days = r_1 + r_2 + ... + r_n
+
+    Simple returns are NOT additive (they compound multiplicatively).
+    For small values (< 5%), log returns ≈ simple returns.
+
+FORWARD RETURN — THE TARGET VARIABLE:
+
+    fwd_ret_1d = r_{t+1} = (P_{t+1} - P_t) / P_t
+
+    In code: close.pct_change(1).shift(-1)
+
+    The .shift(-1) moves the return ONE ROW BACKWARD, meaning on row for day t,
+    you see the return that will happen tomorrow (day t+1).
+
+    This is what your model is trying to predict:
+    "Given everything I know today, what will tomorrow's return be?"
+
+    CRITICAL WARNING — DATA LEAKAGE:
+    fwd_ret_1d must NEVER be used as an input feature.
+    It is ONLY the label (y). Using it as input would mean you fed the answer
+    into the model — the model would learn perfectly but fail completely in live trading.
+
+
+--------------------------------------------------------------------------------
+1.3 TECHNICAL INDICATORS — MATHEMATICAL DERIVATION
+--------------------------------------------------------------------------------
+
+RSI — RELATIVE STRENGTH INDEX (period = 14)
+--------------------------------------------
+
+Step 1: Compute daily price changes
+    delta_t = P_t - P_{t-1}
+
+Step 2: Separate gains and losses
+    gain_t = delta_t  if delta_t > 0, else 0
+    loss_t = |delta_t| if delta_t < 0, else 0
+
+Step 3: Compute exponential moving average of gains and losses
+    The pipeline uses Wilder's smoothing (EWM with com = period - 1):
+    avg_gain_t = (avg_gain_{t-1} * 13 + gain_t) / 14
+
+    In pandas: gain.ewm(com=13, min_periods=14).mean()
+    (com = center of mass = period - 1 = 13 for 14-period RSI)
+
+Step 4: Compute RS (Relative Strength)
+    RS_t = avg_gain_t / avg_loss_t
+
+Step 5: Compute RSI
+    RSI_t = 100 - (100 / (1 + RS_t))
+
+Interpretation:
+    RSI > 70 : overbought — stock may be due for a pullback
+    RSI < 30 : oversold — stock may be due for a bounce
+    RSI = 50 : neutral momentum
+
+Why it matters for the model:
+    RSI captures MOMENTUM. Stocks that have been going up recently
+    tend to continue going up (momentum effect) but also risk reverting.
+    The model learns when momentum is likely to continue vs. exhaust.
+
+
+BOLLINGER BANDS (period = 20, std multiplier = 2)
+--------------------------------------------------
+
+Step 1: Compute 20-day Simple Moving Average (Middle Band)
+    SMA_t = (P_t + P_{t-1} + ... + P_{t-19}) / 20
+
+Step 2: Compute 20-day rolling standard deviation
+    sigma_t = sqrt[ (1/20) * sum_{i=0}^{19} (P_{t-i} - SMA_t)^2 ]
+
+Step 3: Compute bands
+    Upper_t = SMA_t + 2 * sigma_t
+    Lower_t = SMA_t - 2 * sigma_t
+
+Step 4: %B (where is price within the bands?)
+    %B_t = (P_t - Lower_t) / (Upper_t - Lower_t)
+
+    %B = 1.0 : price at upper band
+    %B = 0.5 : price at middle band (SMA)
+    %B = 0.0 : price at lower band
+    %B > 1.0 : price above upper band (strong uptrend or breakout)
+    %B < 0.0 : price below lower band (strong downtrend)
+
+Step 5: Bandwidth (measures volatility)
+    BB_width_t = (Upper_t - Lower_t) / SMA_t
+
+    High bandwidth = high volatility
+    Low bandwidth = tight range ("squeeze") — often precedes a big move
+
+Statistical interpretation:
+    Under the assumption of normality, ~95% of prices should fall within
+    2 standard deviations of the mean. So prices near the bands are
+    statistically unusual — though markets are NOT normally distributed.
+
+
+MACD — MOVING AVERAGE CONVERGENCE DIVERGENCE (12, 26, 9)
+---------------------------------------------------------
+
+Step 1: Fast EMA (12-day Exponential Moving Average)
+    EMA_fast_t = alpha_fast * P_t + (1 - alpha_fast) * EMA_fast_{t-1}
+    where alpha_fast = 2 / (12 + 1) = 0.1538
+
+Step 2: Slow EMA (26-day)
+    EMA_slow_t = alpha_slow * P_t + (1 - alpha_slow) * EMA_slow_{t-1}
+    where alpha_slow = 2 / (26 + 1) = 0.0741
+
+Step 3: MACD Line
+    MACD_t = EMA_fast_t - EMA_slow_t
+
+    MACD > 0 : short-term average above long-term → upward momentum
+    MACD < 0 : short-term below long-term → downward momentum
+
+Step 4: Signal Line (9-day EMA of MACD)
+    Signal_t = EMA(MACD, 9)_t
+
+Step 5: Histogram
+    Hist_t = MACD_t - Signal_t
+
+    Histogram crossing zero = MACD crossing signal = buy/sell signal
+    Histogram increasing  = momentum accelerating
+    Histogram decreasing  = momentum decelerating (possible reversal)
+
+EMA vs SMA:
+    EMA gives MORE WEIGHT to recent prices.
+    The weight of P_{t-k} in an EMA = alpha * (1-alpha)^k
+    So recent prices matter exponentially more.
+    SMA treats all periods equally — EMA is more responsive.
+
+
+VOLUME RATIO
+------------
+
+vol_ratio_t = V_t / mean(V_{t-19:t})
+
+    V_t = today's trading volume
+    Denominator = 20-day rolling average volume
+
+    vol_ratio > 1.5 : unusually high volume — institutional activity, news event
+    vol_ratio < 0.5 : thin trading — avoid (wide spreads, unreliable price action)
+
+    Volume confirms price moves:
+    Price up + Volume up = strong bullish signal
+    Price up + Volume down = weak move, possibly not sustained
+
+
+ATR PROXY (Simplified)
+----------------------
+
+True ATR (Wilder's) uses:
+    TR_t = max(High_t - Low_t, |High_t - Close_{t-1}|, |Low_t - Close_{t-1}|)
+    ATR = EMA(TR, 14)
+
+The pipeline uses a simplified version:
+    atr_pct_t = (High_t - Low_t) / Close_t
+
+    This is the daily range as a fraction of price.
+    It captures: how volatile was this stock today, relative to its price?
+
+    High atr_pct = wide intraday swings = riskier stock on that day
+    Low atr_pct  = tight range = calm day
+
+
+ANNUALIZED VOLATILITY (used for Nifty index)
+--------------------------------------------
+
+    sigma_daily  = std(log_returns over 20 days)
+    sigma_annual = sigma_daily * sqrt(252)
+
+    Why sqrt(252)?
+    252 = number of trading days per year on NSE.
+    If daily returns are i.i.d. (independent, identically distributed),
+    then variance scales linearly with time:
+    var(annual) = 252 * var(daily)
+    std(annual) = sqrt(252) * std(daily)
+
+    Typical NSE values:
+    - Nifty index: ~15-20% annualized volatility in calm markets
+    - Individual stocks: 25-50% annualized volatility
+    - High-volatility stocks: 60-100%+
+
+
+--------------------------------------------------------------------------------
+1.4 PARQUET FILES — WHY NOT CSV
+--------------------------------------------------------------------------------
+
+CSV:
+    - Text format: "1234.56,5678.90,..."
+    - Slow to read/write
+    - No dtype preservation (everything is string until parsed)
+    - Large file size
+
+Parquet (columnar binary format):
+    - Stores column by column (not row by row)
+    - For analytics (reading specific columns), 10-100x faster than CSV
+    - Preserves dtypes (float64, datetime, etc.)
+    - Built-in compression (~5x smaller than CSV)
+    - Native support in pandas, Spark, DuckDB, PyArrow
+
+For machine learning:
+    - You read the SAME columns millions of times during training
+    - Columnar storage means only the needed columns are read from disk
+    - This is why Kaggle competitions use parquet
+
+
+--------------------------------------------------------------------------------
+1.5 RETURNS MATRIX — WHAT IT IS AND WHY
+--------------------------------------------------------------------------------
+
+Shape: (2371 days, 295 stocks)
+
+Each cell [t, s] = daily return of stock s on day t
+
+    RELIANCE.NS  TCS.NS   INFY.NS  ...
+2015-01-01  0.0123   -0.0045   0.0078  ...
+2015-01-02  -0.0089   0.0123  -0.0034  ...
+...
+
+Why this structure?
+    This is the input for cross-sectional modeling.
+    On any given day, you have a vector of 295 returns.
+    The question is: can features computed BEFORE today predict
+    which stocks will have the HIGHEST returns TOMORROW?
+
+    This framing — predicting relative performance across stocks —
+    is called cross-sectional return forecasting.
+    It is the foundation of systematic equity investing at quant firms.
+
+
+================================================================================
+PART 2: TIME SERIES THEORY — FOUNDATIONS
+================================================================================
+
+--------------------------------------------------------------------------------
+2.1 STATIONARITY — THE MOST IMPORTANT CONCEPT
+--------------------------------------------------------------------------------
+
+A time series X_t is WEAKLY STATIONARY if:
+    1. E[X_t] = mu (constant mean, does not depend on t)
+    2. Var[X_t] = sigma^2 (constant variance)
+    3. Cov[X_t, X_{t+k}] depends only on k, not on t
+
+WHY IT MATTERS:
+    ARIMA, VAR, and most classical models assume stationarity.
+    If your series is not stationary, the model will "fit" the trend
+    rather than the actual dynamics. Forecasts will be unreliable.
+
+STOCK PRICES ARE NOT STATIONARY:
+    Nifty went from ~5000 in 2010 to ~21000 in 2024.
+    The mean is clearly not constant.
+    Prices follow a random walk with drift.
+
+STOCK RETURNS ARE (APPROXIMATELY) STATIONARY:
+    Returns fluctuate around ~0 with roughly constant variance.
+    This is why we model RETURNS, not prices.
+
+DIFFERENCING:
+    If X_t is non-stationary, d = (X_t - X_{t-1}) may be stationary.
+    This is the "d" in ARIMA(p, d, q).
+
+    Price → first difference = return → usually stationary
+    So ARIMA on returns uses d=0 (already differenced)
+    ARIMA on prices needs d=1
+
+
+--------------------------------------------------------------------------------
+2.2 ADF TEST — AUGMENTED DICKEY-FULLER TEST
+--------------------------------------------------------------------------------
+
+Null hypothesis H0: series has a unit root (NON-stationary)
+Alternative H1: series is stationary
+
+Test statistic:
+    delta(X_t) = alpha + beta*t + gamma*X_{t-1} + sum(delta_i * delta(X_{t-i})) + epsilon_t
+    Test: is gamma = 0? (unit root = gamma = 0)
+
+Interpretation:
+    p-value < 0.05 → reject H0 → series IS stationary
+    p-value > 0.05 → fail to reject H0 → series may have unit root (NON-stationary)
+
+In Python:
+    from statsmodels.tsa.stattools import adfuller
+    result = adfuller(series)
+    print(f"p-value: {result[1]}")
+    # p < 0.05 means stationary
+
+For your project:
+    Prices: p-value ~ 0.5-0.9 (non-stationary, as expected)
+    Returns: p-value ~ 0.00001 (stationary, as expected)
+
+
+--------------------------------------------------------------------------------
+2.3 AUTOCORRELATION — ACF AND PACF
+--------------------------------------------------------------------------------
+
+AUTOCORRELATION FUNCTION (ACF):
+
+    rho(k) = Cov(X_t, X_{t+k}) / Var(X_t)
+
+    rho(k) = correlation of the series with its own k-lag version
+    k=1: how correlated is today's return with yesterday's?
+    k=5: how correlated is today's return with 5 days ago?
+
+    For stock returns: ACF is near zero at all lags (EMH implies this)
+    For volatility: ACF decays slowly (volatility clustering)
+
+PARTIAL AUTOCORRELATION FUNCTION (PACF):
+
+    phi(k) = correlation of X_t and X_{t+k} AFTER removing the effect
+              of all intermediate lags k=1,2,...,k-1
+
+    Used to identify the AR order p:
+    - If PACF cuts off sharply at lag p: AR(p) model is appropriate
+    - If ACF cuts off sharply at lag q: MA(q) model is appropriate
+
+In Python:
+    from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+    plot_acf(returns, lags=40)
+    plot_pacf(returns, lags=40)
+
+For your project's purpose:
+    Plot ACF/PACF of a stock's returns → will look like white noise
+    Plot ACF/PACF of squared returns → will show autocorrelation
+    (squared returns = proxy for volatility → GARCH/HMM territory)
+
+
+================================================================================
+PART 3: ARIMA — AUTOREGRESSIVE INTEGRATED MOVING AVERAGE
+================================================================================
+
+--------------------------------------------------------------------------------
+3.1 BUILDING BLOCKS
+--------------------------------------------------------------------------------
+
+AR(p) — AUTOREGRESSIVE MODEL:
+
+    X_t = c + phi_1 * X_{t-1} + phi_2 * X_{t-2} + ... + phi_p * X_{t-p} + epsilon_t
+
+    "Today's value is a linear combination of the last p values plus noise"
+
+    phi_i = autoregressive coefficients (parameters to estimate)
+    epsilon_t ~ N(0, sigma^2) = white noise
+
+    The series is STATIONARY if the roots of the characteristic polynomial
+    (1 - phi_1 * z - phi_2 * z^2 - ... - phi_p * z^p = 0) lie OUTSIDE the unit circle.
+
+MA(q) — MOVING AVERAGE MODEL:
+
+    X_t = mu + epsilon_t + theta_1 * epsilon_{t-1} + ... + theta_q * epsilon_{t-q}
+
+    "Today's value depends on past SHOCKS (residuals), not past values"
+
+    theta_i = moving average coefficients
+    Note: this is NOT the same as a rolling average — it's a regression on past errors
+
+ARMA(p, q):
+
+    X_t = c + phi_1*X_{t-1} + ... + phi_p*X_{t-p}
+            + epsilon_t + theta_1*epsilon_{t-1} + ... + theta_q*epsilon_{t-q}
+
+    Combines both AR and MA components.
+
+ARIMA(p, d, q):
+
+    The "I" = Integrated = differencing.
+    d = number of times to difference before fitting ARMA
+
+    d=0: series already stationary (returns)
+    d=1: first difference (prices → returns)
+    d=2: second difference (rarely needed)
+
+    Process:
+    1. Difference d times to achieve stationarity
+    2. Fit ARMA(p, q) to the differenced series
+    3. Integrate (cumulative sum) the forecasts d times to recover original scale
+
+
+--------------------------------------------------------------------------------
+3.2 MODEL SELECTION
+--------------------------------------------------------------------------------
+
+AIC — AKAIKE INFORMATION CRITERION:
+
+    AIC = 2k - 2 * ln(L)
+
+    k = number of parameters
+    L = maximum likelihood of the model
+
+    Lower AIC = better model
+    AIC penalizes complexity (more parameters → higher AIC)
+    Use for prediction (tends to select larger models)
+
+BIC — BAYESIAN INFORMATION CRITERION:
+
+    BIC = k * ln(n) - 2 * ln(L)
+
+    n = number of observations
+    BIC penalizes MORE severely than AIC for large n
+    Use for model identification (tends to select simpler models)
+
+In practice for financial time series:
+    Plot ACF, PACF → guess initial p, q
+    Fit multiple models → compare AIC/BIC
+    Most financial return series: ARIMA(0,0,0) or ARIMA(1,0,0) wins
+    (near-random walk, minimal autocorrelation)
+
+In Python:
+    from statsmodels.tsa.arima.model import ARIMA
+    model = ARIMA(returns, order=(1, 0, 1))
+    result = model.fit()
+    print(result.summary())
+    forecast = result.forecast(steps=5)
+
+
+--------------------------------------------------------------------------------
+3.3 RESIDUAL DIAGNOSTICS
+--------------------------------------------------------------------------------
+
+After fitting ARIMA, check residuals:
+    1. ACF of residuals should be white noise (no autocorrelation)
+    2. Ljung-Box test: H0 = residuals are white noise (want p > 0.05)
+    3. Q-Q plot: check if residuals are normally distributed
+    4. Histogram: should be roughly bell-shaped
+
+If residuals show autocorrelation: increase p or q
+If residuals show ARCH effects (volatility clustering): add GARCH
+
+IMPORTANT FOR YOUR PROJECT:
+    ARIMA will work as a BASELINE but expect poor results.
+    Stock returns have ~0 predictability with linear time series models.
+    This is actually an IMPORTANT RESULT — it validates the Efficient Market Hypothesis
+    and motivates using more sophisticated cross-sectional ML models.
+    Frame this in your project: "ARIMA serves as the baseline confirming EMH.
+    Cross-sectional gradient boosting finds signal ARIMA cannot."
+
+
+================================================================================
+PART 4: SARIMA — SEASONAL ARIMA
+================================================================================
+
+SARIMA(p, d, q)(P, D, Q)[s]
+
+s = seasonal period:
+    s=5  : weekly seasonality (Monday effect, Friday effect)
+    s=21 : monthly seasonality
+    s=63 : quarterly seasonality (earnings seasons)
+
+The model:
+    (1 - phi_1*B - ... - phi_p*B^p) *
+    (1 - Phi_1*B^s - ... - Phi_P*B^{sP}) *
+    (1-B)^d * (1-B^s)^D * X_t
+    = (1 + theta_1*B + ... + theta_q*B^q) *
+      (1 + Theta_1*B^s + ... + Theta_Q*B^{sQ}) * epsilon_t
+
+    B = backshift operator: B*X_t = X_{t-1}
+    Capital letters (P, D, Q) = seasonal component parameters
+
+In simpler terms:
+    Non-seasonal part: captures short-term dynamics (lags 1, 2, ..., p)
+    Seasonal part: captures seasonal dynamics (lags s, 2s, ..., P*s)
+    D=1 means: X_t - X_{t-s} (seasonal differencing)
+
+For NSE stocks, interesting seasonal patterns:
+    - Monday effect: returns tend to be lower on Mondays (global phenomenon)
+    - Budget day effects: February budget creates anomalous patterns
+    - Quarterly earnings: stocks often move around results announcement
+    - FII flows: foreign institutional flows have monthly patterns
+
+In Python:
+    from statsmodels.tsa.statespace.sarimax import SARIMAX
+    model = SARIMAX(returns, order=(1,0,1), seasonal_order=(1,0,1,5))
+    result = model.fit()
+
+How to determine seasonality:
+    Plot seasonal_decompose to visualize seasonal pattern
+    Use periodogram or Fourier analysis to find dominant frequencies
+
+    from statsmodels.tsa.seasonal import seasonal_decompose
+    decomp = seasonal_decompose(prices, model='multiplicative', period=5)
+    decomp.plot()
+
+
+================================================================================
+PART 5: VAR — VECTOR AUTOREGRESSION
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1 THE MODEL
+--------------------------------------------------------------------------------
+
+VAR(p) for K variables:
+
+    Y_t = c + A_1 * Y_{t-1} + A_2 * Y_{t-2} + ... + A_p * Y_{t-p} + epsilon_t
+
+    Y_t = [y_{1t}, y_{2t}, ..., y_{Kt}]' = vector of K time series at time t
+    A_i = K × K coefficient matrix at lag i
+    c    = K × 1 vector of intercepts
+    epsilon_t = K × 1 vector of white noise errors (contemporaneously correlated)
+
+For your project: Y_t = [return_RELIANCE_t, return_TCS_t, return_INFY_t, ...]
+
+Total parameters = K * (K*p + 1)
+For K=10, p=5: 10 * (50 + 1) = 510 parameters — quickly becomes over-parameterized!
+
+This is why VAR is used for small groups of related stocks (sectors), not all 295.
+
+--------------------------------------------------------------------------------
+5.2 GRANGER CAUSALITY
+--------------------------------------------------------------------------------
+
+"Does X Granger-cause Y?"
+Meaning: does knowing X's past improve predictions of Y's future?
+(IMPORTANT: this is NOT causal in the philosophical sense — it's predictive causality)
+
+Test:
+    H0: X does NOT Granger-cause Y (the coefficients of X in the Y equation are all zero)
+    H1: X does Granger-cause Y
+
+Application in your project:
+    "Does HDFCBANK Granger-cause ICICIBANK?"
+    (Are banking sector stocks predictively linked?)
+    "Does Nifty index return Granger-cause individual stock returns?"
+
+In Python:
+    from statsmodels.tsa.stattools import grangercausalitytests
+    result = grangercausalitytests(data[['HDFCBANK', 'ICICIBANK']], maxlag=5)
+
+--------------------------------------------------------------------------------
+5.3 IMPULSE RESPONSE FUNCTION (IRF)
+--------------------------------------------------------------------------------
+
+"If there is a shock (surprise) in stock A today, how does it propagate
+ through the system to affect stocks B, C, D over the next t days?"
+
+Mathematically:
+    IRF_{i,j}(h) = partial derivative of y_{i, t+h} with respect to epsilon_{j,t}
+    = response of variable i at horizon h to a unit shock in variable j at time 0
+
+For your project:
+    "If Reliance has a 1-standard-deviation surprise return today,
+     how does the energy sector (BPCL, ONGC) respond over the next 5 days?"
+
+This is excellent for sector analysis and contagion modeling.
+
+In Python:
+    from statsmodels.tsa.api import VAR
+    model = VAR(data)
+    results = model.fit(maxlags=5, ic='aic')
+    irf = results.irf(10)
+    irf.plot(impulse='HDFCBANK.NS', response='ICICIBANK.NS')
+
+--------------------------------------------------------------------------------
+5.4 FORECAST ERROR VARIANCE DECOMPOSITION (FEVD)
+--------------------------------------------------------------------------------
+
+"What percentage of the forecast error variance of stock Y
+ is explained by shocks in stocks X1, X2, ...?"
+
+This tells you which stocks are the DRIVERS vs FOLLOWERS in a sector.
+
+Example result:
+    HDFCBANK forecast error variance decomposed:
+    - Own shocks: 65%
+    - ICICIBANK shocks: 20%
+    - AXISBANK shocks: 10%
+    - Other: 5%
+
+Interpretation: HDFCBANK is mostly self-driven but ~35% of its surprise
+movements are related to other banking stocks.
+
+
+================================================================================
+PART 6: HMM — HIDDEN MARKOV MODEL
+================================================================================
+
+--------------------------------------------------------------------------------
+6.1 INTUITION
+--------------------------------------------------------------------------------
+
+The market has "hidden states" (regimes) that you cannot observe directly.
+What you observe is the return on each day.
+
+States (hidden):   Bull Market (low volatility, positive drift)
+                   Bear Market (high volatility, negative drift)
+                   Sideways/Chop (medium volatility, no trend)
+
+Observations:      Daily returns of Nifty index
+
+The HMM learns: given the sequence of returns, what was the most likely
+sequence of hidden states?
+
+--------------------------------------------------------------------------------
+6.2 FORMAL DEFINITION
+--------------------------------------------------------------------------------
+
+A Hidden Markov Model is defined by lambda = (A, B, pi):
+
+TRANSITION MATRIX A:
+    A = [a_{ij}] where a_{ij} = P(state = j at t+1 | state = i at t)
+
+    For 3 states (Bull, Bear, Chop):
+    A = | P(Bull→Bull)  P(Bull→Bear)  P(Bull→Chop)  |
+        | P(Bear→Bull)  P(Bear→Bear)  P(Bear→Chop)  |
+        | P(Chop→Bull)  P(Chop→Bear)  P(Chop→Chop)  |
+
+    Each row sums to 1 (must transition to some state).
+    High diagonal values mean states are PERSISTENT (regimes last).
+
+EMISSION DISTRIBUTION B (for Gaussian HMM):
+    B = {N(mu_j, sigma_j^2) for j = 1, ..., N}
+
+    Each state has a Gaussian distribution for the observed returns:
+    State = Bull:  returns ~ N(mu=+0.08%, sigma=0.8%)  [positive, low vol]
+    State = Bear:  returns ~ N(mu=-0.10%, sigma=1.8%)  [negative, high vol]
+    State = Chop:  returns ~ N(mu=+0.01%, sigma=1.2%)  [near zero, medium vol]
+
+    These are LEARNED from data, not pre-specified.
+
+INITIAL STATE DISTRIBUTION pi:
+    pi_i = P(state = i at t=0)
+    pi = [P(start in Bull), P(start in Bear), P(start in Chop)]
+
+--------------------------------------------------------------------------------
+6.3 THREE KEY ALGORITHMS
+--------------------------------------------------------------------------------
+
+FORWARD ALGORITHM (Evaluation):
+    "What is the probability of observing this sequence of returns?"
+    P(O_1, O_2, ..., O_T | lambda)
+
+    Used to: evaluate model quality, compute log-likelihood
+
+    alpha_t(i) = P(O_1, ..., O_t, state_t = i | lambda)
+
+    Recursion:
+    alpha_1(i) = pi_i * b_i(O_1)
+    alpha_t(j) = [sum_i alpha_{t-1}(i) * a_{ij}] * b_j(O_t)
+
+VITERBI ALGORITHM (Decoding):
+    "What is the most likely sequence of hidden states?"
+    argmax_{S_1,...,S_T} P(S_1,...,S_T | O_1,...,O_T, lambda)
+
+    This gives you: "On January 15, 2022, the market was in Bear state"
+    Used for: regime labeling, backtesting regime-conditional strategies
+
+    delta_t(j) = max_{s_1,...,s_{t-1}} P(s_1,...,s_{t-1}, s_t=j, O_1,...,O_t | lambda)
+
+    The Viterbi path is found by backtracking through stored max-arguments.
+
+BAUM-WELCH ALGORITHM (Learning):
+    "Given only the observations, estimate the best parameters lambda = (A, B, pi)"
+    This is the EM (Expectation-Maximization) algorithm applied to HMMs.
+
+    E-step: compute soft state assignments using Forward-Backward algorithm
+    M-step: update A, B, pi to maximize expected log-likelihood
+
+    Iterates until convergence (change in log-likelihood < threshold)
+
+In Python:
+    from hmmlearn.hmm import GaussianHMM
+    import numpy as np
+
+    features = nifty_index[['ret_1d', 'volatility']].values
+    model = GaussianHMM(n_components=3, covariance_type='full', n_iter=1000)
+    model.fit(features)
+    states = model.predict(features)
+
+    # states = array of 0, 1, 2 for each day
+
+--------------------------------------------------------------------------------
+6.4 HOW THE HMM GATES TRADING IN YOUR SYSTEM
+--------------------------------------------------------------------------------
+
+After fitting:
+    State 0 (Bull): low volatility, slightly positive mean → TRADE NORMALLY
+    State 1 (Bear): high volatility, negative mean → REDUCE POSITION SIZE or SKIP
+    State 2 (Chop): medium volatility, near-zero mean → SKIP (no edge)
+
+The gating rule:
+    If today's state = Bear or Chop:
+        Do NOT enter new positions
+        Close existing positions
+    If today's state = Bull:
+        Proceed with LightGBM signals + agent selection
+
+This dramatically improves risk-adjusted returns because you avoid
+trading during market conditions where the model has no edge.
+
+Regime accuracy metric:
+    After fitting, examine: did the model correctly label the COVID crash (Feb-Mar 2020)
+    as a Bear state? Did it label the 2023 bull run as Bull state?
+    Visualize with: plot returns colored by state → should be visually coherent.
+
+
+================================================================================
+PART 7: LIGHTGBM — THE INDUSTRY STANDARD FOR CROSS-SECTIONAL ALPHA
+================================================================================
+
+--------------------------------------------------------------------------------
+7.1 DECISION TREES (FOUNDATION)
+--------------------------------------------------------------------------------
+
+A decision tree for return prediction:
+    if RSI < 30:
+        if vol_ratio > 1.5:
+            predicted_return = 0.012  (oversold + high volume = buy signal)
+        else:
+            predicted_return = 0.003
+    else:
+        if macd_hist > 0:
+            predicted_return = 0.006
+        else:
+            predicted_return = -0.002
+
+A single tree is WEAK — it overfits and captures mostly noise.
+Ensemble methods (Random Forest, Gradient Boosting) combine many weak trees.
+
+--------------------------------------------------------------------------------
+7.2 GRADIENT BOOSTING — MATHEMATICAL DERIVATION
+--------------------------------------------------------------------------------
+
+Goal: minimize loss L(y, F(x)) where:
+    y = actual return (fwd_ret_1d)
+    F(x) = predicted return from the model
+
+For regression: L = (1/2)(y - F(x))^2
+
+ALGORITHM:
+
+Step 0: Initialize with constant prediction
+    F_0(x) = argmin_c sum_i L(y_i, c)
+    For MSE: F_0(x) = mean(y)
+
+Step 1 to M (for each tree m):
+    a. Compute pseudo-residuals (negative gradient):
+       r_i = -[partial L / partial F(x_i)] evaluated at F_{m-1}(x_i)
+       For MSE: r_i = y_i - F_{m-1}(x_i)  (simply the residual!)
+
+    b. Fit a decision tree h_m(x) to the pseudo-residuals {r_i}
+       (The tree learns to predict what the current model gets WRONG)
+
+    c. Compute optimal step size (line search):
+       gamma_m = argmin_gamma sum_i L(y_i, F_{m-1}(x_i) + gamma * h_m(x_i))
+
+    d. Update the model:
+       F_m(x) = F_{m-1}(x) + learning_rate * gamma_m * h_m(x)
+
+The LEARNING RATE (eta, typically 0.01-0.1) shrinks each tree's contribution.
+This is called SHRINKAGE and is the primary regularization in gradient boosting.
+
+INTUITION: Each tree corrects the mistakes of all previous trees.
+After 100 trees, the ensemble captures complex non-linear patterns.
+
+--------------------------------------------------------------------------------
+7.3 LIGHTGBM SPECIFIC INNOVATIONS
+--------------------------------------------------------------------------------
+
+LEAF-WISE TREE GROWTH (vs. level-wise in XGBoost):
+    Standard: grow all leaves at same depth (level-wise)
+    LightGBM: always split the leaf with maximum loss reduction (leaf-wise)
+    Result: asymmetric, deeper trees that capture complex patterns faster
+    Risk: can overfit — control with max_depth and min_data_in_leaf
+
+GRADIENT-BASED ONE-SIDE SAMPLING (GOSS):
+    Most data points in boosting contribute little (small gradients).
+    GOSS: keep all data with large gradients + random sample of small-gradient data.
+    This massively speeds up training with minimal accuracy loss.
+
+EXCLUSIVE FEATURE BUNDLING (EFB):
+    In high-dimensional data, many features are mutually exclusive (rarely non-zero together).
+    LightGBM bundles these into single features, reducing dimensionality automatically.
+
+--------------------------------------------------------------------------------
+7.4 CROSS-SECTIONAL SETUP FOR YOUR PROJECT
+--------------------------------------------------------------------------------
+
+Training data construction:
+    For each stock s on each day t:
+        Features: RSI_{s,t}, BB_pct_b_{s,t}, MACD_{s,t}, vol_ratio_{s,t},
+                  ret_1d_{s,t}, ret_5d_{s,t}, ret_20d_{s,t}, atr_pct_{s,t}
+        Label:    fwd_ret_1d_{s,t} = return of stock s on day t+1
+
+    This creates ~700,000 rows (295 stocks × 2371 days after lookback).
+
+    CRITICAL: add stock ID as a categorical feature so the model
+    learns stock-specific behavior.
+
+    Also add date features:
+    - day_of_week (0=Monday, 4=Friday)
+    - month
+    - quarter
+
+Model parameters for your data:
+    n_estimators=500
+    learning_rate=0.05
+    max_depth=6
+    num_leaves=31
+    min_child_samples=50    (prevents overfitting on thin data)
+    subsample=0.8           (row sampling per tree)
+    colsample_bytree=0.8    (feature sampling per tree)
+    reg_alpha=0.1           (L1 regularization)
+    reg_lambda=1.0          (L2 regularization)
+
+In Python:
+    import lightgbm as lgb
+    model = lgb.LGBMRegressor(
+        n_estimators=500, learning_rate=0.05, max_depth=6,
+        num_leaves=31, min_child_samples=50, subsample=0.8,
+        colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=1.0
+    )
+    model.fit(X_train, y_train,
+              eval_set=[(X_val, y_val)],
+              callbacks=[lgb.early_stopping(50)])
+
+
+================================================================================
+PART 8: INFORMATION COEFFICIENT (IC) — THE QUANT METRIC
+================================================================================
+
+--------------------------------------------------------------------------------
+8.1 WHAT IC IS AND WHY RMSE IS WRONG FOR FINANCE
+--------------------------------------------------------------------------------
+
+RMSE measures absolute prediction error:
+    RMSE = sqrt(mean((predicted - actual)^2))
+
+Why RMSE is misleading for stock return prediction:
+    Suppose your model predicts +0.5% and actual is +0.3%.
+    RMSE penalizes this.
+    BUT: you predicted positive, actual was positive.
+    You made the RIGHT directional call. That's what matters for trading.
+
+What matters in finance:
+    "Did you rank the stocks correctly?"
+    "Did the stocks you predicted would outperform actually outperform?"
+
+This is exactly what the Information Coefficient measures.
+
+--------------------------------------------------------------------------------
+8.2 MATHEMATICAL DEFINITION
+--------------------------------------------------------------------------------
+
+IC = Spearman rank correlation between predicted returns and actual returns
+
+Step 1: Rank predicted returns on day t across all stocks
+    rank(predicted_return_{i,t}) for i = 1, ..., N
+
+Step 2: Rank actual returns
+    rank(actual_return_{i,t}) for i = 1, ..., N
+
+Step 3: Compute Pearson correlation of the ranks
+    IC_t = corr(rank_predicted_t, rank_actual_t)
+
+    IC_t = [sum_i (rank_pred_i - mean_rank)(rank_actual_i - mean_rank)] /
+           sqrt([sum_i (rank_pred_i - mean_rank)^2] * [sum_i (rank_actual_i - mean_rank)^2])
+
+IC range: [-1, +1]
+    IC = +1 : perfect ranking (stocks you ranked #1 had highest return)
+    IC = 0  : no predictive power (random ranking)
+    IC = -1 : perfectly inverse (your model knows the truth but inverted)
+
+In Python:
+    from scipy.stats import spearmanr
+    ic, _ = spearmanr(predicted_returns, actual_returns)
+
+Industry benchmarks:
+    IC > 0.02 : weak but meaningful signal
+    IC > 0.05 : good signal (most quant funds target this)
+    IC > 0.10 : excellent signal (rare in practice)
+    IC > 0.15 : exceptional (world-class signal)
+
+IMPORTANT: Even IC of 0.05 (seemingly small) generates enormous wealth over time
+when applied to hundreds of stocks across thousands of days.
+
+--------------------------------------------------------------------------------
+8.3 ICIR — INFORMATION COEFFICIENT INFORMATION RATIO
+--------------------------------------------------------------------------------
+
+You compute IC separately for each day:
+    IC_1, IC_2, ..., IC_T
+
+ICIR = mean(IC) / std(IC)
+
+This is the Sharpe ratio of your IC signal.
+It measures: "Is the signal consistently good, or does it work some days and fail others?"
+
+Target: ICIR > 0.5 is acceptable, ICIR > 1.0 is good
+
+t-statistic:
+    t = ICIR * sqrt(T)
+    where T = number of days
+    t > 2.0 means the IC is statistically significant at 95% confidence level
+
+If t < 2.0: your signal is likely noise. Do not trade it.
+
+--------------------------------------------------------------------------------
+8.4 IC DECAY ANALYSIS
+--------------------------------------------------------------------------------
+
+How far into the future does your signal remain predictive?
+
+IC_t(h) = correlation between today's predicted ranking and returns h days later
+
+Plot IC vs. h (h = 1, 2, 5, 10, 20 days):
+    - If IC decays rapidly after 1-2 days: high-frequency signal (trade and exit quickly)
+    - If IC is stable for 5-20 days: swing trading signal (hold for 1-4 weeks)
+    - If IC stays positive for 60+ days: momentum factor (long-term signal)
+
+This analysis tells you the OPTIMAL HOLDING PERIOD for your strategy.
+
+
+================================================================================
+PART 9: WALK-FORWARD VALIDATION — THE ONLY CORRECT WAY
+================================================================================
+
+--------------------------------------------------------------------------------
+9.1 WHY RANDOM SPLIT IS WRONG FOR FINANCIAL TIME SERIES
+--------------------------------------------------------------------------------
+
+The standard ML practice:
+    Random 80/20 train-test split
+
+Why this is CATASTROPHICALLY WRONG for time series:
+
+Example: your data is 2015-2024.
+Random split: training might include rows from 2018 (future)
+              test might include rows from 2015 (past).
+
+The model trained on 2018 data and tested on 2015 data.
+It has seen the FUTURE during training. This is called LOOK-AHEAD BIAS.
+
+In financial backtesting, look-ahead bias is the most common reason
+strategies look profitable in testing but fail in live trading.
+
+A model trained on 2020 data "knows" COVID happened. When tested on 2019 data,
+it will have artificially good performance because it learned from the future.
+
+--------------------------------------------------------------------------------
+9.2 WALK-FORWARD VALIDATION SETUP
+--------------------------------------------------------------------------------
+
+Correct approach: always train on PAST, test on FUTURE.
+
+EXPANDING WINDOW:
+    Split 1: Train [2015-2018] → Test [2019 Q1]
+    Split 2: Train [2015-2019 Q1] → Test [2019 Q2]
+    Split 3: Train [2015-2019 Q2] → Test [2019 Q3]
+    ...
+    The training window grows as more data becomes available.
+
+ROLLING WINDOW:
+    Split 1: Train [2015-2017] → Test [2018 Q1]
+    Split 2: Train [2015.25-2017.25] → Test [2018 Q2]
+    Split 3: Train [2015.5-2017.5]   → Test [2018 Q3]
+    ...
+    The training window MOVES (fixed size). Older data is dropped.
+
+For financial ML: rolling window is often preferred because:
+    - Market regimes change: patterns from 2010 may not apply in 2024
+    - Rolling window "forgets" irrelevant old data
+
+In Python (TimeSeriesSplit):
+    from sklearn.model_selection import TimeSeriesSplit
+    tscv = TimeSeriesSplit(n_splits=8)
+    for train_idx, val_idx in tscv.split(X):
+        X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+        y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+        model.fit(X_train, y_train)
+        ic = compute_ic(model.predict(X_val), y_val)
+
+--------------------------------------------------------------------------------
+9.3 PURGING AND EMBARGO
+--------------------------------------------------------------------------------
+
+Even with time-ordered splits, a subtle form of leakage can occur.
+
+PURGING:
+    Your label is fwd_ret_1d (return tomorrow).
+    The last row of training data covers tomorrow's price.
+    The first row of test data covers the same tomorrow's price.
+    These overlap → remove the overlapping rows from the training set.
+    Rule: if your label horizon is h days, purge h rows before the test start.
+
+EMBARGO:
+    After purging, add an additional "embargo" period of E days
+    where neither training nor testing uses data.
+    This prevents any residual leakage from autocorrelated features.
+    Typical: embargo = 5-10 days.
+
+In production quant systems, all of this is mandatory.
+Showing you understand purging/embargo on your CV signals serious quant knowledge.
+
+
+================================================================================
+PART 10: KELLY CRITERION — OPTIMAL POSITION SIZING
+================================================================================
+
+--------------------------------------------------------------------------------
+10.1 DISCRETE KELLY (BINARY OUTCOMES)
+--------------------------------------------------------------------------------
+
+Setup: a bet with:
+    p = probability of winning
+    q = 1 - p = probability of losing
+    b = odds (win b rupees for every 1 rupee bet)
+
+Kelly fraction:
+    f* = (b*p - q) / b = p - q/b
+
+Example:
+    p = 0.55 (55% win rate)
+    b = 1 (even odds, win same amount as you risk)
+    f* = 0.55 - 0.45/1 = 0.10
+
+Optimal bet = 10% of portfolio on this trade.
+
+IMPORTANT: f* maximizes the LONG-RUN GROWTH RATE of wealth (geometric mean),
+not the single-bet expected return.
+
+--------------------------------------------------------------------------------
+10.2 CONTINUOUS KELLY (FOR FINANCIAL RETURNS)
+--------------------------------------------------------------------------------
+
+For returns that are normally distributed:
+
+    f* = mu / sigma^2
+
+    mu = expected return of the position (e.g., predicted return from LightGBM)
+    sigma^2 = variance of returns
+
+This is derived from maximizing E[log(1 + f * R)] where R ~ N(mu, sigma^2).
+
+Practical version (annualized):
+    f* = (mu_annual - r_f) / sigma_annual^2
+
+    Where r_f = risk-free rate (e.g., Indian 10-year G-sec yield ≈ 7%)
+
+--------------------------------------------------------------------------------
+10.3 FRACTIONAL KELLY
+--------------------------------------------------------------------------------
+
+Full Kelly bets are ENORMOUS and volatile.
+With full Kelly: you can lose 40-60% of portfolio in a bad period.
+
+Solution: use a fraction of Kelly, typically 0.25 to 0.5:
+    f = 0.25 * f*   (Quarter Kelly)
+    f = 0.5  * f*   (Half Kelly)
+
+Why fractional?
+    - Model estimates of mu are noisy — overconfident mu inflates f* dangerously
+    - Kelly assumes you can rebalance continuously — you cannot
+    - Fractional Kelly trades some growth rate for dramatically lower variance
+
+Rule of thumb:
+    If your model's IC is ~0.05 (realistic), use Quarter Kelly.
+    If IC > 0.10 (exceptional), Half Kelly is reasonable.
+
+Volatility scaling:
+    Rather than fixed fraction, scale by volatility:
+
+    f_t = target_volatility / sigma_t
+
+    Where target_volatility = 10% annualized (your risk budget)
+          sigma_t = current 20-day realized volatility
+
+    This ensures each position contributes the same risk regardless of the stock's volatility.
+
+
+================================================================================
+PART 11: RISK METRICS — WHAT QUANT FIRMS ACTUALLY MEASURE
+================================================================================
+
+--------------------------------------------------------------------------------
+11.1 SHARPE RATIO
+--------------------------------------------------------------------------------
+
+Sharpe = (R_portfolio - R_riskfree) / sigma_portfolio * sqrt(252)
+
+    R_portfolio = mean daily return of the portfolio
+    R_riskfree  = daily risk-free rate (Indian G-sec ÷ 252)
+    sigma_portfolio = std of daily portfolio returns
+    sqrt(252) = annualization factor
+
+Interpretation:
+    Sharpe < 0.5 : poor (not worth the risk)
+    Sharpe > 1.0 : good
+    Sharpe > 2.0 : excellent
+    Sharpe > 3.0 : exceptional (rare, Medallion Fund ~3-4)
+
+Key limitation: Sharpe penalizes UPSIDE volatility the same as downside.
+A strategy that has big positive returns with low negative variance
+can look worse than a smoother strategy with smaller gains.
+
+--------------------------------------------------------------------------------
+11.2 MAXIMUM DRAWDOWN (MDD)
+--------------------------------------------------------------------------------
+
+MDD = max over all periods t of [(peak_value_before_t - trough_value_after_peak) / peak_value_before_t]
+
+Step by step:
+    1. Compute cumulative portfolio value over time: V_t
+    2. Running maximum: peak_t = max(V_1, V_2, ..., V_t)
+    3. Drawdown at time t: DD_t = (peak_t - V_t) / peak_t
+    4. MDD = max(DD_1, DD_2, ..., DD_T)
+
+In Python:
+    cumret = (1 + daily_returns).cumprod()
+    rolling_max = cumret.cummax()
+    drawdown = (cumret - rolling_max) / rolling_max
+    mdd = drawdown.min()
+
+Interpretation:
+    MDD = -20% means: at worst, your portfolio was 20% below its previous peak.
+    This is what "blows up" real portfolios — not average returns.
+
+Targets:
+    MDD < 10% : very conservative (acceptable for most investors)
+    MDD < 20% : moderate
+    MDD < 30% : aggressive
+    MDD > 50% : typically unacceptable for institutional capital
+
+RECOVERY TIME: how many days to recover from the maximum drawdown?
+    A 30% drawdown requires a 43% gain to recover (not 30%).
+    Why? If you lose 30%: 100 → 70. To get back to 100: 70 * (1 + x) = 100 → x = 43%.
+
+--------------------------------------------------------------------------------
+11.3 CALMAR RATIO
+--------------------------------------------------------------------------------
+
+Calmar = Annualized Return / |Maximum Drawdown|
+
+    Calmar > 0.5 : acceptable
+    Calmar > 1.0 : good
+    Calmar > 3.0 : excellent
+
+Preferred by many practitioners over Sharpe because:
+    - It directly answers: "How much return do I get per unit of worst-case loss?"
+    - More relevant to investor psychology (they fear drawdown more than volatility)
+
+--------------------------------------------------------------------------------
+11.4 SORTINO RATIO
+--------------------------------------------------------------------------------
+
+Like Sharpe, but ONLY penalizes DOWNSIDE volatility:
+
+Sortino = (R_portfolio - R_target) / downside_deviation * sqrt(252)
+
+downside_deviation = std of returns that are BELOW the target (usually 0)
+
+    downside_deviation = sqrt(mean(min(r_t - target, 0)^2))
+
+Sortino > Sharpe is expected (and correct) — it's a higher bar.
+A strategy with Sortino >> Sharpe has lots of upside volatility but
+controlled downside, which is desirable.
+
+--------------------------------------------------------------------------------
+11.5 INFORMATION RATIO
+--------------------------------------------------------------------------------
+
+For strategies relative to a benchmark (e.g., Nifty 500 index):
+
+IR = (R_strategy - R_benchmark) / tracking_error
+
+tracking_error = std(R_strategy - R_benchmark) daily, then annualized
+
+IR > 0.5 : acceptable active management
+IR > 1.0 : good
+IR > 2.0 : exceptional active management
+
+
+================================================================================
+PART 12: CROSS-SECTIONAL ALPHA — THE QUANT FRAMEWORK
+================================================================================
+
+--------------------------------------------------------------------------------
+12.1 TIME SERIES VS. CROSS-SECTIONAL APPROACH
+--------------------------------------------------------------------------------
+
+TIME SERIES APPROACH (what everyone does):
+    "Predict tomorrow's return of RELIANCE"
+    Model one stock, one series
+    Evaluate: RMSE of predictions
+
+CROSS-SECTIONAL APPROACH (what GS/JPM does):
+    "Which stocks will outperform tomorrow?"
+    Model all stocks simultaneously
+    Evaluate: IC (rank correlation of predicted vs. actual ranks)
+
+Why cross-sectional is more powerful:
+    1. You have N times more data (295 stocks vs. 1)
+    2. You avoid the "prediction is near zero" problem
+       (stock returns are near-zero on average — the relative ranking has much
+        more signal than the absolute level)
+    3. You can construct long-short portfolios:
+       - Buy the top ranked stocks
+       - Short the bottom ranked stocks
+       - The portfolio is MARKET NEUTRAL — it makes money if you rank correctly,
+         regardless of whether the market goes up or down
+
+--------------------------------------------------------------------------------
+12.2 FACTOR MODEL FOUNDATIONS
+--------------------------------------------------------------------------------
+
+The fundamental model (APT — Arbitrage Pricing Theory):
+
+    r_{i,t} = alpha_i + sum_k beta_{i,k} * f_{k,t} + epsilon_{i,t}
+
+    r_{i,t} = return of stock i on day t
+    alpha_i = idiosyncratic return (this is what you're trying to capture)
+    beta_{i,k} = exposure of stock i to factor k
+    f_{k,t} = return of factor k on day t (market, size, value, momentum, etc.)
+    epsilon_{i,t} = residual (specific to stock i, uncorrelated with factors)
+
+FACTORS (these are your features in a cross-sectional model):
+    Momentum:    ret_20d (past return predicts future return in medium term)
+    Mean-reversion: ret_1d (short-term reversal — yesterday's losers bounce back)
+    Quality:     (earnings stability, leverage — harder to compute from OHLCV)
+    Volatility:  atr_pct, bb_width (low vol stocks tend to outperform)
+    Liquidity:   vol_ratio (high volume = easier to trade)
+
+Each feature you computed in the pipeline IS a factor.
+
+--------------------------------------------------------------------------------
+12.3 LONG-SHORT PORTFOLIO CONSTRUCTION
+--------------------------------------------------------------------------------
+
+After LightGBM produces predicted returns for all 295 stocks on a given day:
+
+Step 1: Rank all stocks by predicted return
+    Rank 1 = highest predicted return
+    Rank 295 = lowest predicted return
+
+Step 2: Decile assignment
+    Top decile (Rank 1-30): LONG candidates
+    Bottom decile (Rank 265-295): SHORT candidates
+    Middle deciles: ignore
+
+Step 3: Weight assignment (equal weight or IC-weighted)
+    Long portfolio: equal weight each of the top 30
+    Short portfolio: equal weight each of the bottom 30
+
+Step 4: HMM regime filter
+    If regime = Bear: LONG only (no shorts, don't want to short in panic selling)
+    If regime = Chop: no positions
+    If regime = Bull: full long-short
+
+Step 5: Kelly sizing at portfolio level
+    Each position = (total_capital * target_volatility) / (stock_volatility * sqrt(N))
+    This equalizes risk contribution from each position.
+
+
+================================================================================
+PART 13: PROJECT STRUCTURE SUMMARY FOR CV/COURSE
+================================================================================
+
+TITLE: "Regime-Adaptive Cross-Sectional Alpha Model for NSE Equities"
+
+WHAT MAKES IT STAND OUT:
+    1. Cross-sectional framing (295 stocks, not just one)
+    2. Regime detection with HMM (market-conditional strategy)
+    3. Information Coefficient as evaluation metric (not RMSE)
+    4. Walk-forward validation with purging/embargo
+    5. Kelly position sizing with volatility adjustment
+    6. Proper risk metrics: Sharpe, MDD, Calmar, IC, ICIR
+    7. Baseline models (ARIMA, SARIMA, VAR) vs. advanced models (LightGBM)
+    8. Production pipeline: data → features → model → backtest → paper trade
+
+CHAPTERS:
+    1. Data Engineering (NSE 500, yfinance, feature engineering)
+    2. Stationarity Analysis (ADF test, ACF/PACF plots)
+    3. Baseline: ARIMA/SARIMA on individual stocks
+    4. VAR: cross-stock dynamics and Granger causality
+    5. Regime Detection: HMM on Nifty index
+    6. Alpha Model: LightGBM cross-sectional return ranking
+    7. Walk-forward backtesting with IC analysis
+    8. Portfolio construction and risk metrics
+    9. Paper trading simulation (Backtrader)
+    10. Conclusions and limitations
+
+VOCABULARY TO USE:
+    "cross-sectional return forecasting"
+    "regime-conditional position sizing"
+    "walk-forward validation with purging"
+    "information coefficient and ICIR"
+    "long-short market-neutral portfolio"
+    "volatility-targeted Kelly sizing"
+    "Granger causality between sectoral indices"
+    "ARIMA baseline confirms weak-form EMH in NSE returns"
+
+WHAT TO SAY IN INTERVIEWS:
+    "I found that ARIMA on individual stock returns yielded near-zero IC (0.01-0.02),
+     consistent with the weak-form Efficient Market Hypothesis.
+     The cross-sectional LightGBM model achieved IC of ~0.04-0.06, suggesting
+     that relative return predictability exists even when absolute return prediction fails.
+     The HMM regime filter improved the Sharpe ratio from 0.8 to 1.3 by
+     avoiding the Bear state (which the model was poorly calibrated for)."
+
+    This answer demonstrates: EMH knowledge, IC literacy, regime awareness,
+    practical backtest interpretation. This is exactly what quant interviewers want.
+
+
+================================================================================
+END OF KNOWLEDGE BASE
+Last updated: March 2026
+Project: Aegis — NSE 500 Cross-Sectional Alpha System
+================================================================================

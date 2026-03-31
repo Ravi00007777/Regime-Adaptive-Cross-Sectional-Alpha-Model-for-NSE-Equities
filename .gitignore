@@ -1,0 +1,27 @@
+# Raw stock parquets — too large for GitHub (224MB)
+# Regenerate by running: python3 src/data_pipeline.py
+data/raw/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+venv/
+.venv/
+
+# macOS
+.DS_Store
+*.textClipping
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Models (large binary files — save separately)
+*.pth
+*.onnx
+*.pkl
+*.joblib
+
+# Logs
+*.log
