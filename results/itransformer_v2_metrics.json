@@ -1,0 +1,14 @@
+{
+  "mean_ic": 0.02233855019544186,
+  "std_ic": 0.09808128465894225,
+  "icir": 0.22775548131449982,
+  "n_days": 467,
+  "model_source": "itransformer_v2_rank_loss",
+  "train_seconds": 198.682,
+  "epochs": 50,
+  "hidden_dim": 128,
+  "n_heads": 8,
+  "n_layers": 3,
+  "pred_len": 5,
+  "device": "cuda"
+}

@@ -1,0 +1,10 @@
+{
+  "mean_ic": 0.006275871130788368,
+  "std_ic": 0.09178101105224298,
+  "icir": 0.06837875350072203,
+  "n_days": 737,
+  "model_source": "trained",
+  "model_path": "/Users/shubhamkumarmandal/Desktop/RTSM_Project/results/lgbm_alpha_model.txt",
+  "model_seconds": 1.921,
+  "best_iteration": 54
+}

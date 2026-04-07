@@ -1,8 +1,8 @@
 # Raw stock parquets — too large for GitHub (224MB)
-# Regenerate by running: python3 src/data_pipeline.py
+# Regenerate: python3 src/data_pipeline.py
 data/raw/
 
-# Python
+# Python cache
 __pycache__/
 *.py[cod]
 *.pyo
@@ -14,14 +14,28 @@ venv/
 .DS_Store
 *.textClipping
 
-# Jupyter
+# Jupyter checkpoints
 .ipynb_checkpoints/
 
-# Models (large binary files — save separately)
-*.pth
-*.onnx
-*.pkl
-*.joblib
+# ── INCLUDED in git (required to run simulation dashboard) ───────────────────
+# results/itransformer_v2.pt   → included ✓  (4MB model weights)
+# results/regime_model.pkl     → included ✓  (HMM model, 2KB)
+# data/processed/*.npy         → included ✓  (feature matrix & labels)
 
-# Logs
+# Block OTHER large binary formats not needed for running
+*.onnx
+*.joblib
+*.pth
+
+# Logs and scratch files
 *.log
+*.tmp
+
+# Deployment scratch files (not needed for demo)
+DEPLOYMENT_COMPLETE.txt
+DEPLOYMENT_READY.txt
+
+# Generated HTML dashboards (obsolete)
+results/dashboard.html
+results/dashboard_professional.html
+results/professional_dashboard.png
