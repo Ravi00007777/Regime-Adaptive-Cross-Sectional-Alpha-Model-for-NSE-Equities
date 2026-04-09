@@ -9,6 +9,10 @@ __pycache__/
 .env
 venv/
 .venv/
+.venv311/
+
+# Accidental nested copy of this repo (do not commit)
+Regime-Adaptive-Cross-Sectional-Alpha-Model-for-NSE-Equities/
 
 # macOS
 .DS_Store

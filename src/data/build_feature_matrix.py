@@ -58,9 +58,8 @@ def align_stocks(stock_data: dict, date_index: pd.DatetimeIndex) -> tuple[np.nda
         # Reindex to common dates
         df_aligned = df.reindex(date_index)
 
-        # Forward-fill missing values
-        df_aligned.fillna(method='ffill', inplace=True)
-        df_aligned.fillna(method='bfill', inplace=True)
+        # Fill missing values in a pandas-version-compatible way
+        df_aligned = df_aligned.ffill().bfill()
 
         # Features
         for i, feat in enumerate(FEATURES):

@@ -559,7 +559,8 @@ if st.session_state.running:
         X = features[fi-SEQ: fi].astype(np.float32)
         X_t = torch.FloatTensor(X).unsqueeze(0).to(DEVICE)
         with torch.no_grad():
-            scores = model(X_t).cpu().numpy()[0]
+            # Avoid torch->numpy bridge dependency on some local builds
+            scores = np.asarray(model(X_t).detach().cpu()[0].tolist(), dtype=np.float32)
 
         top_idx    = np.argsort(-scores)[:top_n]
         top_tks    = [tickers[i] for i in top_idx]
